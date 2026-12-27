@@ -19,6 +19,7 @@
 #include "core/tmdb.h"
 #include "ui/qr.h"
 #include "core/app.h"
+#include "platform/plat.h"
 #include "core/json.h"
 #include "core/stremio.h"
 #include "screens/player.h"
@@ -237,7 +238,7 @@ static void leave(void) { kbd_stop(); } /* Search keeps its query and results fo
 static int is_lnk(const Item *it) { return !strcmp(it->type, "link"); }
 static const Item *focused(void) { return S.zone == 2 && S.ri < S.items.n && !is_coll(&S.items.items[S.ri]) && !is_lnk(&S.items.items[S.ri]) ? &S.items.items[S.ri] : NULL; } /* (a collection: no title menu) */
 static void ptr_off(void);
-static void kbd_start(void) { S.typing = 1; S.zone = 0; S.kr = -1; S.caretAt = app_now(); SDL_StartTextInput(); fprintf(stderr, "[search] the system keyboard asked for\n"); }
+static void kbd_start(void) { if (!plat_text_input()) return; S.typing = 1; S.zone = 0; S.kr = -1; S.caretAt = app_now(); SDL_StartTextInput(); fprintf(stderr, "[search] the system keyboard asked for\n"); }
 static void kbd_stop(void) { if (!S.typing) return; S.typing = 0; SDL_StopTextInput(); }
 static void typed_crumb(const char *u) { char w[48]; int n = 0; for (const unsigned char *p = (const unsigned char *)u; *p; p++) if ((*p & 0xc0) != 0x80) n++; snprintf(w, sizeof w, "typed %d character%s", n, n == 1 ? "" : "s"); app_breadcrumb(w); } /* (how much, never what) */
 static void text_in(const char *u) { if (!S.typing || !u) return; if (!strcmp(u, "\b")) { type_key(NK + 1); return; } /* (the TV keyboard's delete key: #113) */ typed_crumb(u); if (is_link(u) && strlen(u) > 12) { link_set(u); return; } /* (a link pasted in whole) */ char q[64]; snprintf(q, sizeof q, "%s", S.q); size_t n = strlen(q); for (const char *p = u; *p && n < 40; p++) { unsigned char c = (unsigned char)*p; q[n++] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c; } q[n] = 0; set_q(q); } /* (letters as the on-screen keys type them) */
@@ -274,7 +275,8 @@ static int key(int k) {
     }
     else if (k == K_UP) {
       if (S.kr > 0) { float xc = key_local_xc(S.kr, S.kc); S.kr--; S.kc = nearest_col(S.kr, xc); }
-      else S.kr = -1; /* (the top row: up to the bar's keyboard button) */
+      else if (plat_text_input()) S.kr = -1; /* (the top row: up to the bar's keyboard button) */
+      else { topnav_focus(); return 1; }
     }
     else if (k == K_DOWN) {
       if (S.kr < rows) { float xc = key_local_xc(S.kr, S.kc); S.kr++; S.kc = nearest_col(S.kr, xc); }
@@ -345,11 +347,12 @@ static void draw(void) {
   int rtl = app_rtl(); float ia = ease_apply(EASE_CSS_EASE, timer_x(&S.in)), iy = 22 * (1 - ia); int act = !topNav.active;
   gfx_opacity_push(S.in.on ? ia : 1); gfx_offset_push(0, S.in.on ? iy : 0); /* the pieces rise in; the grid only fades (its own scroll stays) */
   /* the query box */
-  const float QW = 552 - 76 - 12; /* the field, then its keyboard button */
+  const int hasSysKbd = plat_text_input();
+  const float QW = hasSysKbd ? (552 - 76 - 12) : 552; /* the field, then its keyboard button when supported */
   float qx = rtl ? SB_W - LEFT_X - QW : LEFT_X, qy = TOP_Y;
   gfx_rrect(qx, qy, QW, 76, 20, WHITE_A(S.typing ? 26 : 18)); gfx_ring(qx, qy, QW, 76, 20, S.typing ? 2 : 1, S.typing ? col_alpha(ACC2 | 0xff000000u, 0.85f) : WHITE_A(26)); /* (typed into: its edge lit) */
   icon_draw("search_box", rtl ? qx + QW - 24 - 32 : qx + 24, qy + 22, 32, WHITE_A(153));
-  { float bx = rtl ? SB_W - LEFT_X - 552 : LEFT_X + QW + 12; int bf = act && S.zone == 0 && S.kr < 0 && !S.typing;
+  if (hasSysKbd) { float bx = rtl ? SB_W - LEFT_X - 552 : LEFT_X + QW + 12; int bf = act && S.zone == 0 && S.kr < 0 && !S.typing;
     if (bf) gfx_rrect(bx, qy, 76, 76, 20, ACC); else { gfx_rrect(bx, qy, 76, 76, 20, WHITE_A(S.typing ? 30 : 18)); gfx_ring(bx, qy, 76, 76, 20, 1, WHITE_A(26)); }
     icon_draw("kbd", bx + 76 / 2 - 18, qy + 76 / 2 - 18, 36, bf ? ACC_FG : WHITE_A(S.typing ? 255 : 200)); hit_add(bx, qy, 76, 76, kbd_tap, NULL, 0, 0); }
   float tx = rtl ? qx + QW - 24 - 32 - 16 : qx + 24 + 32 + 16, th = text_line_height(32);

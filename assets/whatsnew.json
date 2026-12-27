@@ -1,6 +1,16 @@
 {
-  "version": "0.8.1",
+  "version": "0.8.2",
   "items": [
+    {
+      "icon": "kbd",
+      "title": "Fix Search Keyboard Crash",
+      "text": "Removed the system-keyboard button in Search on webOS that crashed SDL2 on LG TVs, widening the search field and letting Up reach the top bar directly."
+    },
+    {
+      "icon": "reviews",
+      "title": "Prism Bug & Log Reporting",
+      "text": "Switched Report a bug / Share logs to Prism's own encryption key and cleaned up Jellyfin-relevant issue categories."
+    },
     {
       "icon": "reviews",
       "title": "Cleaner Reviews Panel",
