@@ -273,10 +273,10 @@ static void settings_page(float a, int focus, float usbOn, int about) { /* about
     { const char *u = T("Up to date"), *wl = T("What\xe2\x80\x99s new"); float sw = 40 + text_width(u, 26, 700, 0), ww = 40 + 26 + 10 + text_width(wl, 26, 700, 0);
       gfx_rrect(tx, ty, sw, sh, sh / 2, WHITE_A(24)); text_draw(u, tx + 20, ty + sh / 2 - text_line_height(26) / 2.0f, 26, 700, WHITE_A(230), 0, 0, ALIGN_LEFT);
       float wx = tx + sw + 14; gfx_rrect(wx, ty, ww, sh, sh / 2, WHITE_A(14)); gfx_ring(wx, ty, ww, sh, sh / 2, 1, WHITE_A(46)); icon_draw("g_spark", wx + 18, ty + sh / 2 - 13, 26, ACC2); text_draw(wl, wx + 54, ty + sh / 2 - text_line_height(26) / 2.0f, 26, 700, WHITE_A(240), 0, 0, ALIGN_LEFT); }
-    static const char *AL[3] = { "Check for updates", "Report a bug / Share logs", "Join our Discord" };
-    float ry = cy + ch + 16; for (int i = 0; i < 3; i++) { int f = i == focus; float rh = 66, pk = f ? ok_press() : 0, d = 6 * pk;
+    static const char *AL[2] = { "Check for updates", "Report a bug / Share logs" };
+    float ry = cy + ch + 16; for (int i = 0; i < 2; i++) { int f = i == focus; float rh = 66, pk = f ? ok_press() : 0, d = 6 * pk;
       if (f) lglass_accent(cx + d, ry + d * 0.6f, cw - 2 * d, rh - 1.2f * d, 18, 1);
-      float lx = cx + 24; if (i == 2) { icon_draw("discord", lx, ry + rh / 2 - 17, 34, f ? ACC_FG : RGB(0x58, 0x65, 0xf2)); lx += 34 + 18; }
+      float lx = cx + 24;
       text_draw(T(AL[i]), lx, ry + rh / 2 - text_line_height(28) / 2.0f, 28, 600, f ? ACC_FG : i == 1 ? ACC3 | 0xff000000u : WHITE_A(240), -0.2f, cw - 60, ALIGN_LEFT); ry += rh + 8; }
     { icon_draw("g_heart", cx + 24, ry + 16, 32, ACC2); text_draw_wrapped(T("Support the project / Request a feature"), cx + 24 + 44, ry + 10, cw * 0.55f, 2, 30, 800, WHITE_A(255), -0.4f, ALIGN_LEFT, 30 * 1.18f); } /* (its codes further down) */
     gfx_opacity_pop(); return; }

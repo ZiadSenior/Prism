@@ -8,7 +8,7 @@ function open(code, page, privB64) { // page: base64 of SBL3 | one-time key (65)
   if (b.length < 97 || b.slice(0, 4).toString() !== 'SBL3') throw new Error('not a sealed log page');
   var eph = b.slice(4, 69), ec = crypto.createECDH('prime256v1'); ec.setPrivateKey(Buffer.from(privB64, 'base64'));
   var shared = ec.computeSecret(eph);
-  var key = crypto.createHash('sha256').update('stremioorigin-logs-v1|' + code + '|').update(eph).update(shared).digest();
+  var key = crypto.createHash('sha256').update('prism-logs-v1|' + code + '|').update(eph).update(shared).digest();
   var d = crypto.createDecipheriv('aes-256-gcm', key, b.slice(69, 81)); d.setAAD(Buffer.from('SBL3|' + code, 'utf8')); d.setAuthTag(b.slice(81, 97));
   return zlib.gunzipSync(Buffer.concat([d.update(b.slice(97)), d.final()])).toString('utf8');
 }

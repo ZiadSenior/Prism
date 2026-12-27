@@ -332,7 +332,7 @@ char *logseal_seal(const char *code, const unsigned char devPub[65], const char 
   if (devPub[0] != 4 || !uECC_valid_public_key(devPub + 1, cv)) return NULL;
   uint8_t eph[65], priv[32], shared[32]; eph[0] = 4;
   if (!uECC_make_key(eph + 1, priv, cv) || !uECC_shared_secret(devPub + 1, priv, shared, cv)) return NULL;
-  char pre[64]; int pl = snprintf(pre, sizeof pre, "stremioorigin-logs-v1|%s|", code);
+  char pre[64]; int pl = snprintf(pre, sizeof pre, "prism-logs-v1|%s|", code);
   size_t kl = (size_t)pl + 65 + 32; uint8_t *km = malloc(kl), key[32];
   memcpy(km, pre, (size_t)pl); memcpy(km + pl, eph, 65); memcpy(km + pl + 65, shared, 32); sbc_sha256(km, kl, key); free(km);
   memset(priv, 0, sizeof priv); memset(shared, 0, sizeof shared);

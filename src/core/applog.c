@@ -415,7 +415,7 @@ char *applog_bundle(void) {
    private key, which never leaves the developer's computer, opens it) and left on telegra.ph (a free public pages
    service, no account) as a page named after a 4-character code and the day. The code finds the page and works for
    a week; shared again with nothing logged since, the same code; anything new, a new code and a new page ---- */
-static const char *LS_PUB = "BLIuZNSRmaaEoIiRID5ATg12qGR3pd7hV+F+IgIr4a/7cyTEro30rPMVdNx2R1aXWTCNuCDfC7AV2GKg8tpvG9w=";
+static const char *LS_PUB = "BIMxB/xEPZrLAFZrv2rzGhjXMbdaBJ0J3MPG4OZc9HubM/MxHzQ9acd4PtCTElqqQ780jGoaoQT7jL2GBCfBnJE=";
 const char *applog_pubkey(void) { return LS_PUB; } /* (the crash reports seal to the same key) */
 static struct { int running, state; double at; unsigned long lines; char out[64], code[5], *page, lastCode[5]; int lastOk; unsigned long lastLines; } SH; /* lastCode/lastOk: the last share that worked (its code given again when nothing was logged since) */ /* lines: lineCount when its bundle was made */ /* state: 0 working, 1 ok, -1 failed; touched under mu */
 static void share_set(int st, const char *out) { pthread_mutex_lock(&mu); SH.state = st; snprintf(SH.out, sizeof SH.out, "%s", out); SH.running = 0; free(SH.page); SH.page = NULL; pthread_mutex_unlock(&mu); }
@@ -445,7 +445,7 @@ static void on_page(int status, const unsigned char *body, size_t len, void *ud)
 static void on_account(int status, const unsigned char *body, size_t len, void *ud) { /* a throwaway author for this one page */
   (void)len; (void)ud; cJSON *r = api_result(status, body); const cJSON *t = cJSON_GetObjectItemCaseSensitive(r, "access_token");
   if (!cJSON_IsString(t) || !*t->valuestring) { cJSON_Delete(r); const char *why = status == 200 ? "relay" : "net"; fprintf(stderr, "[logs] share failed: %s (%d)\n", why, status); share_set(-1, why); return; }
-  char title[16], *content; snprintf(title, sizeof title, "sbl %s", SH.code);
+  char title[16], *content; snprintf(title, sizeof title, "prism %s", SH.code);
   size_t cl = strlen(SH.page) + 64; content = malloc(cl); snprintf(content, cl, "[{\"tag\":\"p\",\"children\":[\"%s\"]}]", SH.page); /* base64 needs no JSON escaping */
   Buf f = { 0 }; form_add(&f, "access_token", t->valuestring); form_add(&f, "title", title); form_add(&f, "content", content); free(content); cJSON_Delete(r);
   api_post("createPage", f.p, on_page); free(f.p);

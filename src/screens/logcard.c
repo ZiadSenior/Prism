@@ -32,18 +32,18 @@ static struct { int open, started, state, pick, sel; double at, doneAt, outAt; c
 /* where this build's issues go, and what it says it is: each platform's own repo (an Android TV report filed on the
    webOS repo as "webOS" was the wrong place) */
 static const char *issues_url(void) { return "https://github.com/ZiadSenior/Prism/issues/new"; }
-static const char *plat_label(void) { return strstr(plat_device_name(), "Android") ? "Android%20TV" : "webOS"; }
+static const char *plat_label(void) { return "webOS"; }
 #define CW 1040.0f /* the reasons' width; the region baked for the glass: CW x CH */
 #define CH 760.0f
 #define LP 56.0f    /* the card's padding */
 #define TW 520.0f   /* sent: the words' column, the code to scan beside it */
 #define QS 224.0f
 static Tween wT, hT; /* the card's size: as big as what it holds, gliding when that changes */
-#define NREASON 9
-#define RROWS 5 /* two columns: five, then four */
+#define NREASON 8
+#define RROWS 4 /* two columns: four, then four */
 #define NOTE_ROW NREASON /* (the focus on the note's row under them) */
-static const char *const RV[NREASON] = { "crash", "play", "slow", "subs", "picture", "live", "cast", "menus", "other" };
-static const char *const RL[NREASON] = { "Crashes", "Won\xe2\x80\x99t play", "Buffering or slow", "Subtitles or audio", "Picture", "Live TV", "Phone or cast", "Menus or navigation", "Something else" };
+static const char *const RV[NREASON] = { "crash", "play", "slow", "subs", "picture", "server", "menus", "other" };
+static const char *const RL[NREASON] = { "Crashes", "Won\xe2\x80\x99t play", "Buffering or slow", "Subtitles or audio", "Picture", "Jellyfin connection", "Menus or navigation", "Something else" };
 /* one optional line from the viewer (140 characters at most), typed on their phone: OK on the note's row pops a small
    page over the card with a code to scan (the app's own phone page, core/httpd.c "/note"); what is typed there shows in
    it and on the row as it comes. It goes with the logs, sealed, as their first line ("note ..."), scrubbed like them;
@@ -93,7 +93,7 @@ static void card_size(float *w, float *h) {
   float lh40 = text_line_height(40) + 14, plh = 26 * 1.4f, hint = 44 + 50;
   if (C.pick) { float fw = CW - 2 * LP; int qn = text_wrap_count(T("What went wrong? Your logs go to the developer, sealed: only they can open them."), fw, 2, 26, 400, 0);
     *w = CW; *h = LP + lh40 + qn * plh + 30 + RROWS * (58 + 12) + 6 + 58 + hint; return; }
-  const char *p = T(C.state == 1 ? "Thank you. If you contact us on Discord or in GitHub issues, mention this reference." : "Sending your logs to the developer");
+  const char *p = T(C.state == 1 ? "Thank you. Mention this reference when opening a GitHub issue on ZiadSenior/Prism." : "Sending your logs to the developer");
   float left = lh40, right = 0;
   if (C.state != -1) left += text_wrap_count(p, TW, 4, 26, 400, 0) * plh + 26;
   if (C.state == 1) { left += text_line_height(22) + 4 + text_line_height(60); right = QS + 16 + text_wrap_count(T("Scan to describe it on GitHub"), QS + 20, 2, 20, 500, 0) * 26; }
@@ -148,7 +148,7 @@ static void draw(void) {
       gfx_opacity_pop(); }
     gfx_scale_pop(); gfx_offset_pop(); gfx_opacity_pop(); return; }
   text_draw(T(C.state == 1 ? "Sent to the developer" : "Share logs"), tx, ty, 40, 700, WHITE_A(255), -0.5f, tw, al); ty += text_line_height(40) + 14; /* (sent: that is the news; the reference is only for a conversation) */
-  const char *p = T(C.state == 1 ? "Thank you. If you contact us on Discord or in GitHub issues, mention this reference." : "Sending your logs to the developer");
+  const char *p = T(C.state == 1 ? "Thank you. Mention this reference when opening a GitHub issue on ZiadSenior/Prism." : "Sending your logs to the developer");
   float plh = 26 * 1.4f; if (C.state != -1) { int pn = text_wrap_count(p, tw, 4, 26, 400, 0); text_draw_wrapped(p, tx, ty, tw, 4, 26, 400, WHITE_A(210), 0, al, plh); ty += pn * plh + 26; } /* (failed: there is no code to scan, only the reason) */
   if (C.state == 1) { /* the code rises in; its letters stand apart, always left to right */
     float t = (float)(app_now() - C.doneAt), k = ease_q(t / 0.3f), w = text_width(C.out, 60, 700, 12);
