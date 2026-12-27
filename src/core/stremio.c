@@ -1798,18 +1798,51 @@ static void send_jf_progress(const char *vid, double toMs) {
   free(body);
 }
 
+static int url_query_param(const char *url, const char *key, char *out, size_t cap) {
+  if (cap) out[0] = 0;
+  if (!url || !key || !*key || !cap) return 0;
+  size_t klen = strlen(key);
+  for (const char *p = url; *p; p++) {
+    if ((p == url || p[-1] == '?' || p[-1] == '&') && !strncasecmp(p, key, klen) && p[klen] == '=') {
+      const char *v = p + klen + 1;
+      size_t n = 0;
+      while (v[n] && v[n] != '&' && v[n] != '#') n++;
+      if (n >= cap) n = cap - 1;
+      memcpy(out, v, n);
+      out[n] = 0;
+      return n > 0;
+    }
+  }
+  return 0;
+}
+
 void jf_report_play_start(const char *vid, const char *streamUrl) {
   const char *srv = jf_server_url();
   if (!srv[0] || !vid || !*vid || !sb_auth_key()) return;
   if (progReq) { net_cancel(progReq); progReq = 0; }
+  char prevSess[128];
+  copy_str(prevSess, sizeof prevSess, activePlayVid[0] ? activePlaySess : "");
   stopPending = 0;
   activePlayPosMs = 0;
   activePlayPaused = 0;
   copy_str(activePlayVid, sizeof activePlayVid, vid);
   const StreamMeta *sm = find_stream_meta(streamUrl);
-  copy_str(activePlayMsId, sizeof activePlayMsId, sm && sm->msId[0] ? sm->msId : vid);
-  copy_str(activePlaySess, sizeof activePlaySess, sm ? sm->playSessionId : "");
-  copy_str(activePlayMethod, sizeof activePlayMethod, sm && sm->playMethod[0] ? sm->playMethod : "DirectPlay");
+  char qMs[128], qSess[128];
+  if (sm && sm->msId[0]) copy_str(activePlayMsId, sizeof activePlayMsId, sm->msId);
+  else if (url_query_param(streamUrl, "MediaSourceId", qMs, sizeof qMs)) copy_str(activePlayMsId, sizeof activePlayMsId, qMs);
+  else copy_str(activePlayMsId, sizeof activePlayMsId, vid);
+  if (sm && sm->playSessionId[0]) copy_str(activePlaySess, sizeof activePlaySess, sm->playSessionId);
+  else if (url_query_param(streamUrl, "PlaySessionId", qSess, sizeof qSess)) copy_str(activePlaySess, sizeof activePlaySess, qSess);
+  else activePlaySess[0] = 0;
+  /* Report "Transcode" for HLS streams so Jellyfin preserves TranscodingInfo and displays Remuxing/Direct Streaming/Transcoding accurately */
+  int isHls = (streamUrl && strstr(streamUrl, ".m3u8") != NULL) ||
+              (sm && (!strcmp(sm->playMethod, "DirectStream") || !strcmp(sm->playMethod, "Transcode")));
+  copy_str(activePlayMethod, sizeof activePlayMethod, isHls ? "Transcode" : "DirectPlay");
+  if (prevSess[0] && strcmp(prevSess, activePlaySess)) {
+    jf_delete_active_encodings(prevSess);
+  }
+  fprintf(stderr, "[jf] play start: item=%s method=%s sess=%s\n",
+          activePlayVid, activePlayMethod, activePlaySess[0] ? activePlaySess : "-");
 
   char url[512], hdr[512];
   snprintf(url, sizeof url, "%s/Sessions/Playing", srv);
@@ -1825,6 +1858,10 @@ void jf_report_play_start(const char *vid, const char *streamUrl) {
   cJSON_Delete(o);
   net_post_hdr_t(url, body, "application/json", hdr, 8000, NULL, NULL);
   free(body);
+}
+
+const char *jf_active_media_source_id(void) {
+  return activePlayMsId;
 }
 
 void jf_report_play_paused(int paused) {
@@ -2591,7 +2628,13 @@ static void record_stream_meta(const char *url, const char *msId, const char *se
                                const char *method, const char *container, const char *vcodec, double bitrate,
                                const SubEntry *subs, int nsubs,
                                const JfAudioTrack *audio, int naudio, int curAudioIdx) {
-  StreamMeta *sm = &streamMetas[streamMetaAt++ % PSESS_MAX];
+  StreamMeta *sm = NULL;
+  if (url && *url) {
+    for (int i = 0; i < PSESS_MAX; i++) {
+      if (streamMetas[i].url[0] && !strcmp(streamMetas[i].url, url)) { sm = &streamMetas[i]; break; }
+    }
+  }
+  if (!sm) sm = &streamMetas[streamMetaAt++ % PSESS_MAX];
   free(sm->subs);
   memset(sm, 0, sizeof *sm);
   copy_str(sm->url, sizeof sm->url, url);

@@ -1,6 +1,16 @@
 {
-  "version": "0.8.2",
+  "version": "0.8.3",
   "items": [
+    {
+      "icon": "g_bolt",
+      "title": "Faster Trickplay Seek Previews",
+      "text": "Prefetches Trickplay sprite sheets around playback and tile boundaries, uses faster 1/2 DCT decoding at 1600px with lower VRAM, matches the active MediaSourceId, prevents tile-edge bleed, and unhides the Previews on the seek bar toggle in Player Studio."
+    },
+    {
+      "icon": "play",
+      "title": "Accurate Jellyfin Remux Reporting",
+      "text": "Fixed HLS Remux streams reporting as Direct Play on the Jellyfin dashboard — including after Direct Play auto-fallback — and eliminated session-stop races when switching streams."
+    },
     {
       "icon": "kbd",
       "title": "Fix Search Keyboard Crash",

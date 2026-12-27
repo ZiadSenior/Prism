@@ -3,8 +3,9 @@
 #define SB_TRICKPLAY_H
 #include "core/seekprev.h"
 
-void   tp_open(const char *vid);
+void   tp_open(const char *vid, const char *msId, double startSec);
 void   tp_close(void);
+void   tp_prefetch(double tSec);
 int    tp_available(void);
 double tp_slot(void);
 int    tp_get(double tSec, SpPic *out);

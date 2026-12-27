@@ -18,6 +18,7 @@ unsigned jf_qc_poll(const char *server, const char *secret, JfQcPollCb cb, void 
 void jf_qc_authenticate(const char *server, const char *secret, SbCb cb, void *ud);
 
 void jf_report_play_start(const char *vid, const char *streamUrl);
+const char *jf_active_media_source_id(void);
 void jf_report_play_paused(int paused);
 void jf_report_play_stopped(const char *vid, double posMs);
 void jf_report_play_stopped_sync(void);

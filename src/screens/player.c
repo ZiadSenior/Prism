@@ -366,7 +366,8 @@ static void fail(const char *t) { if (live_title() && !P.isTrailer && P.open && 
     int jfDirect = !strcmp(P.st.addon, "Jellyfin") && !strstr(P.st.url, ".m3u8");
     if (ref && P.canNext && !live_title() && (jfDirect || (autoUrl[0] && !strcmp(autoUrl, P.st.url)))) {
       if (strcmp(autoVid, P.vid)) { snprintf(autoVid, sizeof autoVid, "%s", P.vid); autoTries = 0; }
-      if (autoTries < 3) { autoTries++; autoUrl[0] = 0; fprintf(stderr, "[best] its pick refused for its format: the next one by itself (%d)\n", autoTries); if (jfDirect && P.vid[0]) jf_report_play_stopped(P.vid, 0); toast(jfDirect ? T("Direct Play not supported — switching to HLS Remux…") : t, 2600, NULL); try_next(); return; } } }
+      if (autoTries < 3) { autoTries++; autoUrl[0] = 0; fprintf(stderr, "[best] its pick refused for its format: the next one by itself (%d)\n", autoTries); toast(jfDirect ? T("Direct Play not supported — switching to HLS Remux…") : t, 2600, NULL); try_next(); return; } } }
+  if (P.vid[0] && !P.isTrailer) jf_report_play_stopped(P.vid, 0);
   char s[400]; snprintf(s, sizeof s, "%s  ·  %s", t, P.canNext ? T("OK: try the next stream  ·  Back: close") : T("Press Back to close")); set_status(s); }
 /* why a stream did not play, in words: what its server answered, the torrent's peers, then the TV's own codes
    ("202 Media Not Found; 203 AV Type Not Founded") read with what the stream's text says it is */
@@ -2783,8 +2784,8 @@ static void play_stream(const Stream *s, const char *vid, double startAt) {
     P.resolving = 1; set_status(""); p2pTok++; P.ytTok = trailer_find(NULL, P.url + 5, 0, on_yt, (void *)(uintptr_t)p2pTok); return; }
   if (!strncmp(P.url, "p2p://", 6)) { fail(T("Stream format not supported")); return; }
   if (!P.isTrailer && strcmp(P.type, "other")) {
-    jf_report_play_start(P.vid, P.url);
-    tp_open(P.vid);
+    jf_report_play_start(P.vid, P.st.url[0] ? P.st.url : P.url);
+    tp_open(P.vid, jf_active_media_source_id(), startAt > 0 ? startAt : 0);
     if (syncplay_in_group() && !syncplay_is_remote() && !syncplay_matches_queue(P.vid) && P.vid[0]) {
       syncplay_set_queue(P.vid, startAt > 0 ? startAt : 0);
     }
@@ -3234,7 +3235,10 @@ void player_tick(float dt) {
   if (P.started && now_() - P.posTick >= 1.0) { P.posTick = now_(); double t = video_time(), b = video_buffered_end(); if (t > 0) P.lastPos = t;
     if (mkv) mkv_set_pos(mkv, t, b > t ? b - t : -1);
     if (mkv && !P.isTrailer) prevspike_tick(mkv, vs == VID_PLAYING && P.live, t, b > t ? b - t : -1); /* (SB_PREVSPIKE only: seek previews measured) */
-    if (tp_available()) { if (sp_active()) sp_close(); }
+    if (tp_available()) {
+      if (sp_active()) sp_close();
+      if (prev_enabled() && !P.isTrailer && !live_bcast()) tp_prefetch(t);
+    }
     else { char sk[300]; snprintf(sk, sizeof sk, "%s|%s|%.0f|%.0f", P.id, P.vid, P.size, dur()); sp_player_tick(P.isTrailer || P.isP2p ? NULL : prev_src_pick(), sk, 0, live_bcast() || !strcmp(P.type, "tv") || !strcmp(P.type, "channel"), t, dur(), b > t ? b - t : -1, (vs == VID_BUFFERING || vs == VID_LOADING) && !P.pw.on, paused() || P.pw.on); } /* seek previews: what plays and how it goes */
     dts_tick();
     if (!P.isTrailer && (!P.embKnown || !P.mkvTracksOk || mkv_state(mkv) == MKV_FALLBACK)) load_emb_tracks(); } /* until the file's list settles (the TV's own list may come late) */
