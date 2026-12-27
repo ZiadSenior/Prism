@@ -2740,18 +2740,24 @@ static void append_api_key(const char *server, const char *relOrAbs, const char 
 }
 
 static int is_jf_remux(const cJSON *ms, const char *transUrl) {
-  if (js_bool(ms, "SupportsDirectStream", 0)) return 1;
-  if (!transUrl || !strstr(transUrl, "TranscodeReasons=")) return 0;
+  if (!transUrl || !transUrl[0]) return 0;
+  /* Subtitle burn-in always forces full video transcoding */
+  if (strstr(transUrl, "SubtitleMethod=Encode")) return 0;
   static const char *const REENCODE[] = {
     "VideoCodecNotSupported", "AudioCodecNotSupported",
     "VideoBitrateNotSupported", "VideoLevelNotSupported",
     "VideoProfileNotSupported", "VideoBitDepthNotSupported",
-    "AudioBitrateNotSupported", "AudioChannelsNotSupported"
+    "AudioBitrateNotSupported", "AudioChannelsNotSupported",
+    "SubtitleCodecNotSupported", "AnamorphicVideoNotSupported",
+    "InterlacedVideoNotSupported", "RefFramesNotSupported",
+    "VideoFramerateNotSupported", "VideoResolutionNotSupported",
+    "VideoRangeTypeNotSupported"
   };
   for (size_t i = 0; i < sizeof REENCODE / sizeof *REENCODE; i++) {
     if (strstr(transUrl, REENCODE[i])) return 0;
   }
-  return 1;
+  if (strstr(transUrl, "TranscodeReasons=")) return 1;
+  return js_bool(ms, "SupportsDirectStream", 0);
 }
 
 static int extract_ms_info(const cJSON *ms, const char *srv, const char *tok,

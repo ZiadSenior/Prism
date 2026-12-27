@@ -1,6 +1,11 @@
 {
-  "version": "0.8.3",
+  "version": "0.8.4",
   "items": [
+    {
+      "icon": "play",
+      "title": "Accurate HLS Remux vs Transcode Detection",
+      "text": "Fixed HLS streams with subtitle burn-in or codec re-encoding being mislabeled as Remux (HLS), kept the primary HLS fallback preferred over bitrate-capped tiers, and updated the Direct Play fallback notice."
+    },
     {
       "icon": "g_bolt",
       "title": "Faster Trickplay Seek Previews",

@@ -366,7 +366,7 @@ static void fail(const char *t) { if (live_title() && !P.isTrailer && P.open && 
     int jfDirect = !strcmp(P.st.addon, "Jellyfin") && !strstr(P.st.url, ".m3u8");
     if (ref && P.canNext && !live_title() && (jfDirect || (autoUrl[0] && !strcmp(autoUrl, P.st.url)))) {
       if (strcmp(autoVid, P.vid)) { snprintf(autoVid, sizeof autoVid, "%s", P.vid); autoTries = 0; }
-      if (autoTries < 3) { autoTries++; autoUrl[0] = 0; fprintf(stderr, "[best] its pick refused for its format: the next one by itself (%d)\n", autoTries); toast(jfDirect ? T("Direct Play not supported — switching to HLS Remux…") : t, 2600, NULL); try_next(); return; } } }
+      if (autoTries < 3) { autoTries++; autoUrl[0] = 0; fprintf(stderr, "[best] its pick refused for its format: the next one by itself (%d)\n", autoTries); toast(jfDirect ? T("Direct Play not supported — switching to HLS…") : t, 2600, NULL); try_next(); return; } } }
   if (P.vid[0] && !P.isTrailer) jf_report_play_stopped(P.vid, 0);
   char s[400]; snprintf(s, sizeof s, "%s  ·  %s", t, P.canNext ? T("OK: try the next stream  ·  Back: close") : T("Press Back to close")); set_status(s); }
 /* why a stream did not play, in words: what its server answered, the torrent's peers, then the TV's own codes
