@@ -49,6 +49,7 @@ typedef struct {
   double bitrate;
 } JfPlayInfo;
 int jf_stream_play_info(const char *streamUrl, JfPlayInfo *out);
+const char *jf_stream_direct_url(const char *streamUrl);
 
 const char *jf_device_id(void);
 void jf_ws_pump(void);

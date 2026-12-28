@@ -7,6 +7,11 @@
 #include <stddef.h>
 /* the local address for url with reqHdrs / respHdrs ("Name: value" lines); 0 when the proxy cannot start (then url) */
 int hproxy_url(const char *url, const char *reqHdrs, const char *respHdrs, char *out, size_t cap);
+/* Local proxy URL for a Jellyfin HLS playlist: rewrites playlist URLs through 127.0.0.1 and
+   normalizes bloated MPEG-TS PCR lag (DTS - PCR > 1.5 s) in-place on .ts segments. */
+int hproxy_hls_pcr_url(const char *url, char *out, size_t cap);
+/* Residual (firstPts - PCR) lead in seconds for an active hproxy_hls_pcr_url() stream, or 0. */
+double hproxy_pcr_lead(const char *localUrl);
 
 /* A file the TV plays through here so the app sees its bytes as they pass (the subtitle reader takes its subtitle
    blocks from them: no second download beside the film). A new local address each call; the tap's ud is held (ref +1)

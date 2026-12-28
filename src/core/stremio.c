@@ -1723,6 +1723,7 @@ int lib_cw_info(const Item *it, CwInfo *out) {
 #define PSESS_MAX 32
 typedef struct {
   char url[SB_URL_MAX];
+  char directUrl[SB_URL_MAX];
   char msId[128];
   char playSessionId[128];
   char playMethod[32];
@@ -1836,7 +1837,9 @@ void jf_report_play_start(const char *vid, const char *streamUrl) {
   else activePlaySess[0] = 0;
   /* Report "Transcode" for HLS streams so Jellyfin preserves TranscodingInfo and displays Remuxing/Direct Streaming/Transcoding accurately */
   int isHls = (streamUrl && strstr(streamUrl, ".m3u8") != NULL) ||
-              (sm && (!strcmp(sm->playMethod, "DirectStream") || !strcmp(sm->playMethod, "Transcode")));
+              (sm && (!strcmp(sm->playMethod, "DirectStream") ||
+                      !strcmp(sm->playMethod, "DirectStreamAudio") ||
+                      !strcmp(sm->playMethod, "Transcode")));
   copy_str(activePlayMethod, sizeof activePlayMethod, isHls ? "Transcode" : "DirectPlay");
   if (prevSess[0] && strcmp(prevSess, activePlaySess)) {
     jf_delete_active_encodings(prevSess);
@@ -2611,6 +2614,7 @@ int sb_stream_addons(const char *type, const char *vid, char (*names)[96], int m
 typedef struct {
   unsigned tok;
   char vid[SB_VID];
+  char hlsMsId[128];
   StreamPartCb part;
   StreamDoneCb done;
   StreamAnsCb ans;
@@ -2626,6 +2630,7 @@ static cJSON *build_webos_device_profile(int forceTranscode);
 
 static void record_stream_meta(const char *url, const char *msId, const char *sessId,
                                const char *method, const char *container, const char *vcodec, double bitrate,
+                               const char *directUrl,
                                const SubEntry *subs, int nsubs,
                                const JfAudioTrack *audio, int naudio, int curAudioIdx) {
   StreamMeta *sm = NULL;
@@ -2638,6 +2643,7 @@ static void record_stream_meta(const char *url, const char *msId, const char *se
   free(sm->subs);
   memset(sm, 0, sizeof *sm);
   copy_str(sm->url, sizeof sm->url, url);
+  copy_str(sm->directUrl, sizeof sm->directUrl, directUrl);
   copy_str(sm->msId, sizeof sm->msId, msId);
   copy_str(sm->playSessionId, sizeof sm->playSessionId, sessId);
   copy_str(sm->playMethod, sizeof sm->playMethod, method);
@@ -2671,6 +2677,25 @@ int jf_stream_play_info(const char *streamUrl, JfPlayInfo *out) {
   return 1;
 }
 
+const char *jf_stream_direct_url(const char *streamUrl) {
+  const StreamMeta *sm = find_stream_meta(streamUrl);
+  return (sm && sm->directUrl[0]) ? sm->directUrl : NULL;
+}
+
+static int ci_contains(const char *hay, const char *needle) {
+  if (!hay || !needle || !*needle) return 0;
+  size_t nlen = strlen(needle);
+  for (const char *p = hay; *p; p++) {
+    if (!strncasecmp(p, needle, nlen)) return 1;
+  }
+  return 0;
+}
+
+static int is_mkv_container(const char *cont) {
+  if (!cont || !*cont) return 0;
+  return ci_contains(cont, "mkv") || ci_contains(cont, "matroska") || ci_contains(cont, "webm");
+}
+
 int jf_stream_audio_tracks(const char *streamUrl, JfAudioTrack *out, int max, int *curIdx) {
   if (curIdx) *curIdx = -1;
   const StreamMeta *sm = find_stream_meta(streamUrl);
@@ -2681,34 +2706,102 @@ int jf_stream_audio_tracks(const char *streamUrl, JfAudioTrack *out, int max, in
   return n;
 }
 
-int jf_hls_switch_audio(const char *hlsUrl, int audioStreamIndex, char *outUrl, size_t cap) {
-  const StreamMeta *sm = find_stream_meta(hlsUrl);
-  if (!sm || !hlsUrl || !strstr(hlsUrl, ".m3u8") || !cap) return 0;
+static int is_ts_copyable_audio(const char *codec) {
+  if (!codec || !*codec) return 0;
+  return !strcasecmp(codec, "aac") || !strcasecmp(codec, "ac3") ||
+         !strcasecmp(codec, "eac3") || !strcasecmp(codec, "mp3");
+}
 
-  /* Find existing AudioStreamIndex= parameter (case-insensitive) and replace or append */
+static void replace_or_append_query_param(char *url, size_t cap, const char *key, const char *val) {
+  size_t klen = strlen(key);
+  char tmp[SB_URL_MAX];
   const char *hit = NULL;
-  for (const char *p = hlsUrl; *p; p++) {
-    if ((p == hlsUrl || p[-1] == '?' || p[-1] == '&') && !strncasecmp(p, "AudioStreamIndex=", 17)) {
+  for (const char *p = url; *p; p++) {
+    if ((p == url || p[-1] == '?' || p[-1] == '&') && !strncasecmp(p, key, klen) && p[klen] == '=') {
       hit = p;
       break;
     }
   }
   if (hit) {
-    size_t pre = (size_t)(hit - hlsUrl);
-    const char *valEnd = hit + 17;
+    size_t pre = (size_t)(hit - url);
+    const char *valEnd = hit + klen + 1;
     while (*valEnd && *valEnd != '&') valEnd++;
-    snprintf(outUrl, cap, "%.*sAudioStreamIndex=%d%s", (int)pre, hlsUrl, audioStreamIndex, valEnd);
+    snprintf(tmp, sizeof tmp, "%.*s%s=%s%s", (int)pre, url, key, val, valEnd);
   } else {
-    snprintf(outUrl, cap, "%s%sAudioStreamIndex=%d", hlsUrl, strchr(hlsUrl, '?') ? "&" : "?", audioStreamIndex);
+    snprintf(tmp, sizeof tmp, "%s%s%s=%s", url, strchr(url, '?') ? "&" : "?", key, val);
   }
+  copy_str(url, cap, tmp);
+}
+
+static int is_video_reencode_url(const char *url) {
+  if (!url || !url[0]) return 0;
+  /* Subtitle burn-in only occurs when Jellyfin selects a subtitle stream AND encodes it;
+     Jellyfin still emits SubtitleMethod=Encode as a default param even when SubtitleStreamIndex=-1. */
+  if (strstr(url, "SubtitleMethod=Encode") && strstr(url, "SubtitleStreamIndex=")) return 1;
+  if (strstr(url, "VideoBitrate=")) return 1;
+  static const char *const VID_REENCODE[] = {
+    "VideoCodecNotSupported", "VideoBitrateNotSupported",
+    "VideoLevelNotSupported", "VideoProfileNotSupported",
+    "VideoBitDepthNotSupported", "SubtitleCodecNotSupported",
+    "AnamorphicVideoNotSupported", "InterlacedVideoNotSupported",
+    "RefFramesNotSupported", "VideoFramerateNotSupported",
+    "VideoResolutionNotSupported", "VideoRangeTypeNotSupported"
+  };
+  for (size_t i = 0; i < sizeof VID_REENCODE / sizeof *VID_REENCODE; i++) {
+    if (strstr(url, VID_REENCODE[i])) return 1;
+  }
+  return 0;
+}
+
+int jf_hls_switch_audio(const char *hlsUrl, int audioStreamIndex, char *outUrl, size_t cap) {
+  const StreamMeta *sm = find_stream_meta(hlsUrl);
+  if (!sm || !hlsUrl || !strstr(hlsUrl, ".m3u8") || !cap) return 0;
+
+  copy_str(outUrl, cap, hlsUrl);
+  char idxBuf[24];
+  snprintf(idxBuf, sizeof idxBuf, "%d", audioStreamIndex);
+  replace_or_append_query_param(outUrl, cap, "AudioStreamIndex", idxBuf);
+
+  /* Update AudioCodec= to match the target track so copyable tracks stream-copy and
+     unsupported tracks (Opus, DTS, TrueHD, FLAC) transcode to AAC. */
+  const char *targetCodec = "aac";
+  int copyable = 0;
+  for (int i = 0; i < sm->naudio; i++) {
+    if (sm->audio[i].idx == audioStreamIndex) {
+      if (is_ts_copyable_audio(sm->audio[i].codec)) {
+        copyable = 1;
+        if (!strcasecmp(sm->audio[i].codec, "eac3")) targetCodec = "eac3";
+        else if (!strcasecmp(sm->audio[i].codec, "ac3")) targetCodec = "ac3";
+        else if (!strcasecmp(sm->audio[i].codec, "mp3")) targetCodec = "mp3";
+        else targetCodec = "aac";
+      }
+      break;
+    }
+  }
+  replace_or_append_query_param(outUrl, cap, "AudioCodec", targetCodec);
+
+  /* Jellyfin hashes PlaySessionId into the HLS transcode cache filename
+     (MD5 of MediaPath-UserAgent-DeviceId-PlaySessionId); generate a fresh ID so
+     the previous track's cached segments are never served to the new decoder. */
+  static unsigned hlsSessSeq;
+  unsigned seq = ++hlsSessSeq;
+  char newSess[40];
+  snprintf(newSess, sizeof newSess, "%08x%08x%08x%08x",
+           (unsigned)time(NULL), (unsigned)SDL_GetTicks(), seq,
+           ((unsigned)audioStreamIndex + 1u) * 0x9e3779b1u);
+  replace_or_append_query_param(outUrl, cap, "PlaySessionId", newSess);
 
   /* Copy sm fields before calling record_stream_meta in case the ring buffer overwrites sm */
-  char msId[128], sessId[128], method[32], container[24], vcodec[32];
+  char msId[128], method[32], container[24], vcodec[32], directUrl[SB_URL_MAX];
   copy_str(msId, sizeof msId, sm->msId);
-  copy_str(sessId, sizeof sessId, sm->playSessionId);
   copy_str(method, sizeof method, sm->playMethod);
+  int vidTranscode = is_video_reencode_url(outUrl);
+  if (vidTranscode) copy_str(method, sizeof method, "Transcode");
+  else if (!copyable) copy_str(method, sizeof method, "DirectStreamAudio");
+  else copy_str(method, sizeof method, "DirectStream");
   copy_str(container, sizeof container, sm->container);
   copy_str(vcodec, sizeof vcodec, sm->vcodec);
+  copy_str(directUrl, sizeof directUrl, sm->directUrl);
   double bitrate = sm->bitrate;
   JfAudioTrack audio[16];
   int naudio = sm->naudio;
@@ -2720,7 +2813,7 @@ int jf_hls_switch_audio(const char *hlsUrl, int audioStreamIndex, char *outUrl, 
     if (subs) memcpy(subs, sm->subs, (size_t)nsubs * sizeof *subs);
     else nsubs = 0;
   }
-  record_stream_meta(outUrl, msId, sessId, method, container, vcodec, bitrate, subs, nsubs, audio, naudio, audioStreamIndex);
+  record_stream_meta(outUrl, msId, newSess, method, container, vcodec, bitrate, directUrl, subs, nsubs, audio, naudio, audioStreamIndex);
   free(subs);
   return 1;
 }
@@ -2739,25 +2832,18 @@ static void append_api_key(const char *server, const char *relOrAbs, const char 
   }
 }
 
-static int is_jf_remux(const cJSON *ms, const char *transUrl) {
+/* Returns 0 = video/subtitle Transcode, 1 = Direct Stream (audio-only transcode), 2 = Remux (no re-encode). */
+static int jf_hls_kind(const cJSON *ms, const char *transUrl) {
   if (!transUrl || !transUrl[0]) return 0;
-  /* Subtitle burn-in always forces full video transcoding */
-  if (strstr(transUrl, "SubtitleMethod=Encode")) return 0;
-  static const char *const REENCODE[] = {
-    "VideoCodecNotSupported", "AudioCodecNotSupported",
-    "VideoBitrateNotSupported", "VideoLevelNotSupported",
-    "VideoProfileNotSupported", "VideoBitDepthNotSupported",
-    "AudioBitrateNotSupported", "AudioChannelsNotSupported",
-    "SubtitleCodecNotSupported", "AnamorphicVideoNotSupported",
-    "InterlacedVideoNotSupported", "RefFramesNotSupported",
-    "VideoFramerateNotSupported", "VideoResolutionNotSupported",
-    "VideoRangeTypeNotSupported"
+  if (is_video_reencode_url(transUrl)) return 0;
+  static const char *const AUD_REENCODE[] = {
+    "AudioCodecNotSupported", "AudioBitrateNotSupported", "AudioChannelsNotSupported"
   };
-  for (size_t i = 0; i < sizeof REENCODE / sizeof *REENCODE; i++) {
-    if (strstr(transUrl, REENCODE[i])) return 0;
+  for (size_t i = 0; i < sizeof AUD_REENCODE / sizeof *AUD_REENCODE; i++) {
+    if (strstr(transUrl, AUD_REENCODE[i])) return 1;
   }
-  if (strstr(transUrl, "TranscodeReasons=")) return 1;
-  return js_bool(ms, "SupportsDirectStream", 0);
+  if (strstr(transUrl, "TranscodeReasons=")) return 2;
+  return js_bool(ms, "SupportsDirectStream", 0) ? 2 : 0;
 }
 
 static int extract_ms_info(const cJSON *ms, const char *srv, const char *tok,
@@ -2842,7 +2928,7 @@ static Stream *grow_stream_item(Stream **items, int *count, int *cap) {
 }
 
 static void append_jf_hls_stream(Stream **items, int *count, int *cap,
-                                 const cJSON *ms, const char *msId, const char *msName,
+                                 const cJSON *ms, const char *vid, const char *msId, const char *msName,
                                  const char *resTag, const char *vcodec, const char *acodec,
                                  const char *sessId, const char *transUrl,
                                  const SubEntry *subs, int nsubs,
@@ -2851,20 +2937,34 @@ static void append_jf_hls_stream(Stream **items, int *count, int *cap,
   const char *tok = sb_auth_key();
   Stream *s = grow_stream_item(items, count, cap);
   if (!s) return;
-  int remux = is_jf_remux(ms, transUrl);
+  int kind = jf_hls_kind(ms, transUrl);
+  char reasons[160] = "", segCont[24] = "";
+  url_query_param(transUrl, "TranscodeReasons", reasons, sizeof reasons);
+  url_query_param(transUrl, "SegmentContainer", segCont, sizeof segCont);
+  fprintf(stderr, "[jf] hls (%s, ds=%d, seg=%s, reasons=%s)\n",
+          kind == 2 ? "remux" : kind == 1 ? "direct-stream" : "transcode",
+          js_bool(ms, "SupportsDirectStream", 0),
+          segCont[0] ? segCont : "ts", reasons[0] ? reasons : "-");
   append_api_key(srv, transUrl, tok, s->url, sizeof s->url);
   copy_str(s->addon, sizeof s->addon, "Jellyfin");
-  copy_str(s->name, sizeof s->name, remux ? "Remux (HLS)" : "Transcode (HLS)");
+  copy_str(s->name, sizeof s->name, kind == 2 ? "Remux (HLS)" : kind == 1 ? "Direct Stream (HLS)" : "Transcode (HLS)");
   snprintf(s->title, sizeof s->title, "%s%s%s%s%s%s%s \xc2\xb7 %s",
            msName[0] ? msName : "Stream",
            resTag[0] ? " \xc2\xb7 " : "", resTag,
            vcodec[0] ? " \xc2\xb7 " : "", vcodec,
            acodec[0] ? " \xc2\xb7 " : "", acodec,
-           remux ? "HLS (no re-encode)" : "HLS Transcode");
+           kind == 2 ? "HLS (no re-encode)" : kind == 1 ? "HLS (audio transcode)" : "HLS Transcode");
   s->nsubs = nsubs;
   int curAud = parse_hls_audio_idx(s->url, auds, nauds);
-  record_stream_meta(s->url, msId, sessId, remux ? "DirectStream" : "Transcode",
-                     "ts (HLS)", vcodec, js_num(ms, "Bitrate", 0),
+  char directUrl[SB_URL_MAX] = "";
+  if (is_mkv_container(js_str(ms, "Container", "")) && srv[0] && vid && *vid && tok && *tok) {
+    snprintf(directUrl, sizeof directUrl,
+             "%s/Videos/%s/stream?static=true&MediaSourceId=%s&DeviceId=%s&api_key=%s",
+             srv, vid, msId, jf_device_id(), tok);
+  }
+  record_stream_meta(s->url, msId, sessId,
+                     kind == 2 ? "DirectStream" : kind == 1 ? "DirectStreamAudio" : "Transcode",
+                     !strcasecmp(segCont, "mp4") ? "fMP4 (HLS)" : "ts (HLS)", vcodec, js_num(ms, "Bitrate", 0), directUrl,
                      subs, nsubs, auds, nauds, curAud);
 }
 
@@ -2889,14 +2989,24 @@ static void append_jf_transcode_options(Stream **items, int *count, int *cap,
   int defAud = parse_hls_audio_idx(transUrl, auds, nauds);
   char audParam[40] = "";
   if (defAud >= 0) snprintf(audParam, sizeof audParam, "&AudioStreamIndex=%d", defAud);
-  char sessParam[128] = "";
-  if (sessId && *sessId) snprintf(sessParam, sizeof sessParam, "&PlaySessionId=%s", sessId);
+  char directUrl[SB_URL_MAX] = "";
+  if (is_mkv_container(js_str(ms, "Container", "")) && srv[0] && vid && *vid && tok && *tok) {
+    snprintf(directUrl, sizeof directUrl,
+             "%s/Videos/%s/stream?static=true&MediaSourceId=%s&DeviceId=%s&api_key=%s",
+             srv, vid, msId, dev, tok);
+  }
 
   for (size_t i = 0; i < sizeof TIERS / sizeof *TIERS; i++) {
     /* Only offer bitrate tiers meaningfully lower than the source file's bitrate */
     if (srcBps > 0 && srcBps <= TIERS[i].totalBps * 1.1) continue;
     Stream *s = grow_stream_item(items, count, cap);
     if (!s) return;
+    char tierSess[40] = "";
+    char sessParam[128] = "";
+    if (sessId && *sessId) {
+      snprintf(tierSess, sizeof tierSess, "%.28s%02x", sessId, (unsigned)(i + 1));
+      snprintf(sessParam, sizeof sessParam, "&PlaySessionId=%s", tierSess);
+    }
     snprintf(s->url, sizeof s->url,
              "%s/Videos/%s/master.m3u8?DeviceId=%s&MediaSourceId=%s&VideoCodec=h264&AudioCodec=ac3,eac3,aac,mp3"
              "&VideoBitrate=%d&AudioBitrate=384000&MaxStreamingBitrate=%d&MaxWidth=%d"
@@ -2910,8 +3020,8 @@ static void append_jf_transcode_options(Stream **items, int *count, int *cap,
     snprintf(s->title, sizeof s->title, "%s \xc2\xb7 %s \xc2\xb7 h264 \xc2\xb7 HLS Transcode",
              msName[0] ? msName : "Stream", TIERS[i].res);
     s->nsubs = nsubs;
-    record_stream_meta(s->url, msId, sessId, "Transcode",
-                       "ts (HLS)", "h264", TIERS[i].totalBps,
+    record_stream_meta(s->url, msId, tierSess[0] ? tierSess : sessId, "Transcode",
+                       "ts (HLS)", "h264", TIERS[i].totalBps, directUrl,
                        subs, nsubs, auds, nauds, defAud);
   }
 }
@@ -2955,7 +3065,7 @@ static void on_jf_hls_fallback(int st, const unsigned char *b, size_t n, void *u
       int nsubs = extract_ms_info(ms, srv, tok, vcodec, sizeof vcodec, acodec, sizeof acodec,
                                   resTag, sizeof resTag, subs, 32, auds, 16, &nauds);
       append_jf_hls_stream(&r->items, &r->count, &r->cap,
-                           ms, msId, msName, resTag, vcodec, acodec,
+                           ms, r->vid, msId, msName, resTag, vcodec, acodec,
                            sessId, transUrl, subs, nsubs, auds, nauds);
       append_jf_transcode_options(&r->items, &r->count, &r->cap,
                                   ms, r->vid, msId, msName, sessId, transUrl,
@@ -3018,19 +3128,27 @@ static void on_jf_playback_info(int st, const unsigned char *b, size_t n, void *
           s->size = sz;
           s->nsubs = nsubs;
           record_stream_meta(s->url, msId, sessId, "DirectPlay",
-                             cont, vcodec, js_num(ms, "Bitrate", 0),
+                             cont, vcodec, js_num(ms, "Bitrate", 0), "",
                              subs, nsubs, auds, nauds, -1);
         }
-        if (!transUrl[0]) needHls = 1;
+        if (!transUrl[0]) {
+          needHls = 1;
+          if (!r->hlsMsId[0]) copy_str(r->hlsMsId, sizeof r->hlsMsId, msId);
+        }
       }
 
       if (transUrl[0]) {
-        append_jf_hls_stream(&r->items, &r->count, &r->cap,
-                             ms, msId, msName, resTag, vcodec, acodec,
-                             sessId, transUrl, subs, nsubs, auds, nauds);
-        append_jf_transcode_options(&r->items, &r->count, &r->cap,
-                                    ms, r->vid, msId, msName, sessId, transUrl,
-                                    subs, nsubs, auds, nauds);
+        if (strstr(transUrl, "SubtitleMethod=Encode") && strstr(transUrl, "SubtitleStreamIndex=") && !r->forceTranscode) {
+          needHls = 1;
+          if (!r->hlsMsId[0]) copy_str(r->hlsMsId, sizeof r->hlsMsId, msId);
+        } else {
+          append_jf_hls_stream(&r->items, &r->count, &r->cap,
+                               ms, r->vid, msId, msName, resTag, vcodec, acodec,
+                               sessId, transUrl, subs, nsubs, auds, nauds);
+          append_jf_transcode_options(&r->items, &r->count, &r->cap,
+                                      ms, r->vid, msId, msName, sessId, transUrl,
+                                      subs, nsubs, auds, nauds);
+        }
       }
     }
   }
@@ -3048,6 +3166,9 @@ static void on_jf_playback_info(int st, const unsigned char *b, size_t n, void *
     cJSON_AddBoolToObject(bodyObj, "EnableDirectStream", 1);
     cJSON_AddBoolToObject(bodyObj, "EnableTranscoding", 1);
     cJSON_AddBoolToObject(bodyObj, "AutoOpenLiveStream", 0);
+    /* MediaInfoHelper.cs only applies SubtitleStreamIndex when MediaSourceId matches mediaSource.Id. */
+    if (r->hlsMsId[0]) cJSON_AddStringToObject(bodyObj, "MediaSourceId", r->hlsMsId);
+    cJSON_AddNumberToObject(bodyObj, "SubtitleStreamIndex", -1);
     cJSON_AddItemToObject(bodyObj, "DeviceProfile", build_webos_device_profile(1));
     char *body = cJSON_PrintUnformatted(bodyObj);
     cJSON_Delete(bodyObj);
@@ -3085,10 +3206,11 @@ static cJSON *build_webos_device_profile(int forceTranscode) {
   cJSON_AddStringToObject(t1, "Container", "ts");
   cJSON_AddStringToObject(t1, "Type", "Video");
   cJSON_AddStringToObject(t1, "VideoCodec", "h264,hevc");
-  cJSON_AddStringToObject(t1, "AudioCodec", "ac3,eac3,aac,mp3");
+  cJSON_AddStringToObject(t1, "AudioCodec", "aac,ac3,eac3,mp3");
   cJSON_AddStringToObject(t1, "Protocol", "hls");
   cJSON_AddStringToObject(t1, "Context", "Streaming");
   cJSON_AddStringToObject(t1, "MaxAudioChannels", "6");
+  cJSON_AddNumberToObject(t1, "MinSegments", 1);
   cJSON_AddBoolToObject(t1, "BreakOnNonKeyFrames", 0);
   cJSON_AddItemToArray(tp, t1);
   cJSON_AddItemToObject(p, "TranscodingProfiles", tp);
@@ -3139,6 +3261,9 @@ unsigned sb_streams_ex(const char *type, const char *vid, StreamPartCb part, Str
   cJSON *bodyObj = cJSON_CreateObject();
   cJSON_AddStringToObject(bodyObj, "UserId", uid);
   cJSON_AddBoolToObject(bodyObj, "AutoOpenLiveStream", 1);
+  /* Prevent Jellyfin from burning embedded subtitles into HLS (SubtitleMethod=Encode) when extraction is off; Prism reads MKV subs/fonts directly and still gets external DeliveryUrls. */
+  if (r->forceTranscode) cJSON_AddStringToObject(bodyObj, "MediaSourceId", vid);
+  cJSON_AddNumberToObject(bodyObj, "SubtitleStreamIndex", -1);
   cJSON_AddItemToObject(bodyObj, "DeviceProfile", build_webos_device_profile(r->forceTranscode));
   char *body = cJSON_PrintUnformatted(bodyObj);
   cJSON_Delete(bodyObj);

@@ -9,6 +9,7 @@
 #include <sys/resource.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <strings.h>
 #include <pthread.h>
@@ -24,7 +25,7 @@
 
 /* the streams behind local addresses: a few at a time is plenty (the one playing, the next episode's) */
 #define NENT 8
-typedef struct { unsigned id; char url[4096], req[512], resp[256]; const HpTapOps *tap; void *tapUd; char fin[4096]; int own; } Ent; /* tap: the TV's own bytes looked at as they pass (hproxy_tap_url); fin: where its address led last (redirects), asked straight next time */
+typedef struct { unsigned id; char url[4096], req[512], resp[256]; const HpTapOps *tap; void *tapUd; char fin[4096]; int own; int pcrFix; int64_t pcrShift; int pcrLogged; double pcrLead; } Ent; /* tap: the TV's own bytes looked at as they pass (hproxy_tap_url); fin: where its address led last (redirects), asked straight next time; pcrFix: normalize bloated MPEG-TS PCR lag in-place */
 static Ent ents[NENT]; static int entAt; static unsigned nextId = 1;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static int paceN; static double paceLen, paceWall, paceRead; /* (under mu) */
@@ -35,7 +36,8 @@ static int send_all(int fd, const void *p, size_t n) { const char *c = p; while 
 /* one answer's head, kept until its end so it is sent once, for the last hop (redirects are followed here) */
 typedef struct { int fd, head, sent, status, failed; char hdr[2048]; size_t hl; const Ent *e;
   int pl, sniff; char base[4096]; unsigned char *buf; size_t bl, bc; char pend[3072]; int pendN;
-  int viaFin, retry; long long at; void *tapSt; unsigned tapId; } Conn; /* at: the file offset of the next byte to the TV; tapSt: its tap's state (NULL none) */
+  int viaFin, retry; long long at; void *tapSt; unsigned tapId;
+  unsigned pcrEntId; int pcrMode; int64_t pcrShift; unsigned char tsBuf[188 * 32]; size_t tsBufN; } Conn; /* at: the file offset of the next byte to the TV; tapSt: its tap's state (NULL none); pcrMode: 0 idle, 1 probing, 2 patching, -1 passthrough */
 /* pl: an HLS playlist, kept whole to be rewritten; base: its address after redirects; sniff: its first bytes awaited
    (a playlist by its content though not by its address or type), its head (pend) held until they tell */
 /* an address another one points to (a playlist's line, a redirect): absolute, from the root, or beside it */
@@ -61,8 +63,194 @@ static int buf_add(Conn *c, const unsigned char *p, size_t n) {
 static void tap_feed(Conn *c, const unsigned char *p, size_t n) { if (!n) return;
   if (c->tapId) { pthread_mutex_lock(&mu); for (int i = 0; i < NENT; i++) if (ents[i].id == c->tapId && ents[i].tap) c->tapSt = ents[i].tap->open(ents[i].tapUd, c->at); pthread_mutex_unlock(&mu); c->tapId = 0; } /* (at its first byte, where the answer says it starts; a tap let go meanwhile is not opened) */
   if (c->tapSt) c->e->tap->feed(c->tapSt, p, (long)n); }
+/* ---- MPEG-TS PCR normalization (Jellyfin hardcodes -max_delay 5000000, setting PCR = DTS - 5 s) ---- */
+static int64_t parse_pes_ts(const unsigned char *q) {
+  return (((int64_t)(q[0] >> 1) & 7) << 30) | ((int64_t)q[1] << 22) |
+         (((int64_t)(q[2] >> 1)) << 15) | ((int64_t)q[3] << 7) | ((int64_t)(q[4] >> 1));
+}
+static void patch_ts_pkt(unsigned char *pkt, int64_t shift) {
+  if (pkt[0] != 0x47) return;
+  int afc = (pkt[3] >> 4) & 3;
+  if (afc != 2 && afc != 3) return;
+  int afl = pkt[4];
+  if (afl < 7 || 5 + afl > 188) return;
+  if (!(pkt[5] & 0x10)) return;
+  int64_t base = ((int64_t)pkt[6] << 25) | ((int64_t)pkt[7] << 17) | ((int64_t)pkt[8] << 9) |
+                 ((int64_t)pkt[9] << 1) | ((int64_t)pkt[10] >> 7);
+  int64_t nb = (base + shift) & ((1LL << 33) - 1);
+  pkt[6] = (unsigned char)((nb >> 25) & 0xff);
+  pkt[7] = (unsigned char)((nb >> 17) & 0xff);
+  pkt[8] = (unsigned char)((nb >> 9) & 0xff);
+  pkt[9] = (unsigned char)((nb >> 1) & 0xff);
+  pkt[10] = (unsigned char)(((nb & 1) << 7) | (pkt[10] & 0x7f));
+}
+static int ts_pcr_feed(Conn *c, const unsigned char *p, size_t n) {
+  if (!n) return 1;
+  if (c->pcrMode == 0) c->pcrMode = 1;
+  while (n > 0) {
+    if (c->pcrMode == -1) {
+      if (!send_all(c->fd, p, n)) { c->failed = 1; return 0; }
+      return 1;
+    }
+    if (c->pcrMode == 1) {
+      size_t take = sizeof(c->tsBuf) - c->tsBufN;
+      if (take > n) take = n;
+      memcpy(c->tsBuf + c->tsBufN, p, take);
+      c->tsBufN += take;
+      p += take;
+      n -= take;
+
+      if ((c->tsBufN >= 1 && c->tsBuf[0] != 0x47) ||
+          (c->tsBufN >= 189 && c->tsBuf[188] != 0x47)) {
+        if (!send_all(c->fd, c->tsBuf, c->tsBufN)) { c->failed = 1; return 0; }
+        c->tsBufN = 0;
+        c->pcrMode = -1;
+        continue;
+      }
+
+      int havePcr = 0, haveDts = 0;
+      int64_t firstPcr = 0, firstDts = 0, firstPts = 0;
+      for (size_t i = 0; i + 188 <= c->tsBufN; i += 188) {
+        const unsigned char *pkt = c->tsBuf + i;
+        if (pkt[0] != 0x47) { havePcr = 0; haveDts = 0; break; }
+        int pusi = (pkt[1] >> 6) & 1;
+        int afc = (pkt[3] >> 4) & 3;
+        size_t off = 4;
+        if (afc == 2 || afc == 3) {
+          size_t afl = pkt[4];
+          if (!havePcr && afl >= 7 && 5 + afl <= 188 && (pkt[5] & 0x10)) {
+            firstPcr = ((int64_t)pkt[6] << 25) | ((int64_t)pkt[7] << 17) | ((int64_t)pkt[8] << 9) |
+                       ((int64_t)pkt[9] << 1) | ((int64_t)pkt[10] >> 7);
+            havePcr = 1;
+          }
+          off = 5 + afl;
+        }
+        if (!haveDts && pusi && (afc == 1 || afc == 3) && off + 14 <= 188 &&
+            pkt[off] == 0 && pkt[off + 1] == 0 && pkt[off + 2] == 1) {
+          int flags = pkt[off + 7];
+          if ((flags & 0xc0) == 0xc0 && off + 19 <= 188) {
+            firstPts = parse_pes_ts(pkt + off + 9);
+            firstDts = parse_pes_ts(pkt + off + 14);
+            haveDts = 1;
+          } else if ((flags & 0x80) && off + 14 <= 188) {
+            firstPts = firstDts = parse_pes_ts(pkt + off + 9);
+            haveDts = 1;
+          }
+        }
+        if (havePcr && haveDts) break;
+      }
+
+      if (havePcr && haveDts) {
+        int64_t gap = (firstDts - firstPcr) & ((1LL << 33) - 1);
+        if (gap > 135000 && gap < 1350000) {
+          int64_t shift = gap - 16200;
+          int64_t ptsLeadTicks = 0;
+          int doLog = 0;
+          pthread_mutex_lock(&mu);
+          for (int k = 0; k < NENT; k++) {
+            if (ents[k].id == c->pcrEntId) {
+              if (ents[k].pcrShift > 0 && gap - ents[k].pcrShift >= 6000 && gap - ents[k].pcrShift <= 90000) {
+                shift = ents[k].pcrShift;
+              } else {
+                ents[k].pcrShift = shift;
+              }
+              ptsLeadTicks = (firstPts - ((firstPcr + shift) & ((1LL << 33) - 1))) & ((1LL << 33) - 1);
+              if (ptsLeadTicks > 0 && ptsLeadTicks < 900000) {
+                ents[k].pcrLead = (double)ptsLeadTicks / 90000.0;
+              }
+              if (!ents[k].pcrLogged) { ents[k].pcrLogged = 1; doLog = 1; }
+              break;
+            }
+          }
+          pthread_mutex_unlock(&mu);
+          if (doLog) {
+            fprintf(stderr, "[hproxy] MPEG-TS PCR shifted +%.3f s (gap %.3f s -> %.3f s, pts lead %.3f s)\n",
+                    (double)shift / 90000.0, (double)gap / 90000.0, (double)(gap - shift) / 90000.0, (double)ptsLeadTicks / 90000.0);
+          }
+          c->pcrShift = shift;
+          c->pcrMode = 2;
+          size_t whole = (c->tsBufN / 188) * 188;
+          for (size_t i = 0; i < whole; i += 188) patch_ts_pkt(c->tsBuf + i, c->pcrShift);
+          if (whole > 0 && !send_all(c->fd, c->tsBuf, whole)) { c->failed = 1; return 0; }
+          size_t rem = c->tsBufN - whole;
+          if (rem > 0) memmove(c->tsBuf, c->tsBuf + whole, rem);
+          c->tsBufN = rem;
+        } else {
+          int64_t ptsLeadTicks = (firstPts - firstPcr) & ((1LL << 33) - 1);
+          if (ptsLeadTicks > 0 && ptsLeadTicks < 900000) {
+            pthread_mutex_lock(&mu);
+            for (int k = 0; k < NENT; k++) {
+              if (ents[k].id == c->pcrEntId && ents[k].pcrFix && ents[k].pcrLead <= 0) {
+                ents[k].pcrLead = (double)ptsLeadTicks / 90000.0;
+                break;
+              }
+            }
+            pthread_mutex_unlock(&mu);
+          }
+          if (!send_all(c->fd, c->tsBuf, c->tsBufN)) { c->failed = 1; return 0; }
+          c->tsBufN = 0;
+          c->pcrMode = -1;
+        }
+        continue;
+      }
+
+      if (c->tsBufN == sizeof(c->tsBuf)) {
+        if (!send_all(c->fd, c->tsBuf, c->tsBufN)) { c->failed = 1; return 0; }
+        c->tsBufN = 0;
+        c->pcrMode = -1;
+      }
+      continue;
+    }
+
+    /* pcrMode == 2: patch and stream whole 188-byte packets */
+    if (c->tsBufN > 0) {
+      size_t need = 188 - c->tsBufN;
+      size_t take = n < need ? n : need;
+      memcpy(c->tsBuf + c->tsBufN, p, take);
+      c->tsBufN += take;
+      p += take;
+      n -= take;
+      if (c->tsBufN < 188) return 1;
+      patch_ts_pkt(c->tsBuf, c->pcrShift);
+      if (!send_all(c->fd, c->tsBuf, 188)) { c->failed = 1; return 0; }
+      c->tsBufN = 0;
+    }
+    while (n >= 188) {
+      unsigned char tmp[188 * 32];
+      size_t whole = (n / 188) * 188;
+      if (whole > sizeof(tmp)) whole = sizeof(tmp);
+      memcpy(tmp, p, whole);
+      for (size_t i = 0; i < whole; i += 188) patch_ts_pkt(tmp + i, c->pcrShift);
+      if (!send_all(c->fd, tmp, whole)) { c->failed = 1; return 0; }
+      p += whole;
+      n -= whole;
+    }
+    if (n > 0) {
+      memcpy(c->tsBuf, p, n);
+      c->tsBufN = n;
+      n = 0;
+    }
+  }
+  return 1;
+}
+static void ts_pcr_flush(Conn *c) {
+  if (!c->failed && c->tsBufN > 0) {
+    if (!send_all(c->fd, c->tsBuf, c->tsBufN)) c->failed = 1;
+    c->tsBufN = 0;
+  }
+}
 /* the held head and what came so far, sent as they are: not a playlist after all */
-static int sniff_pass(Conn *c) { c->sniff = 0; int ok = send_all(c->fd, c->pend, (size_t)c->pendN) && (!c->bl || send_all(c->fd, c->buf, c->bl)); if (ok) tap_feed(c, c->buf, c->bl); c->bl = 0; if (!ok) c->failed = 1; return ok; }
+static int sniff_pass(Conn *c) {
+  c->sniff = 0;
+  int ok = send_all(c->fd, c->pend, (size_t)c->pendN);
+  if (ok && c->bl) {
+    if (c->e->pcrFix) ok = ts_pcr_feed(c, c->buf, c->bl);
+    else { ok = send_all(c->fd, c->buf, c->bl); if (ok) tap_feed(c, c->buf, c->bl); }
+  }
+  c->bl = 0;
+  if (!ok) c->failed = 1;
+  return ok;
+}
 static const char *const PASS[] = { "content-type:", "content-length:", "content-range:", "accept-ranges:", "last-modified:", "etag:", NULL };
 static int overridden(const Ent *e, const char *line) { /* the addon's response headers win over the server's */
   const char *c = strchr(line, ':'); if (!c) return 0; size_t n = (size_t)(c - line);
@@ -91,6 +279,7 @@ static int on_body(const unsigned char *p, size_t n, void *ud) { Conn *c = ud; i
     if (m) { c->sniff = 0; c->pl = 1; return 1; } return sniff_pass(c); } /* a playlist by its first line: kept whole as one */
   if (c->pl) { if (c->bl + n > 8u << 20) { c->failed = 1; return 0; } /* (a playlist is a few KB; 8 MB is not one) */
     if (!buf_add(c, p, n)) { c->failed = 1; return 0; } return 1; }
+  if (c->e->pcrFix) { if (!ts_pcr_feed(c, p, n)) { c->failed = 1; return 0; } return 1; }
   if (!send_all(c->fd, p, n)) { c->failed = 1; return 0; } tap_feed(c, p, n); return 1; }
 /* an HLS playlist through here: every address in it (variants, segments, keys, init sections, audio and subtitle
    renditions) made one of ours, so each is fetched with the stream's headers too. Before, the playlist came through
@@ -99,7 +288,7 @@ static int on_body(const unsigned char *p, size_t n, void *ud) { Conn *c = ud; i
 static void send_playlist(Conn *c, unsigned id) {
   size_t cap = c->bl * 3 + 65536, o = 0; char *out = malloc(cap); if (!out) return;
   char abs[4096], enc[12300];
-  #define PUT(s, n) do { size_t _n = (n); if (o + _n < cap) { memcpy(out + o, (s), _n); o += _n; } } while (0)
+  #define PUT(s, n) do { size_t _n = (n); if (o + _n >= cap) { size_t _nc = cap * 2; while (_nc <= o + _n) _nc *= 2; char *_no = realloc(out, _nc); if (!_no) { free(out); return; } out = _no; cap = _nc; } memcpy(out + o, (s), _n); o += _n; } while (0)
   #define OURS(u) do { url_resolve(c->base, (u), abs, sizeof abs); pct_enc(abs, enc, sizeof enc); char _p[64]; int _k = snprintf(_p, sizeof _p, "http://127.0.0.1:%d/s/%u/u/", port, id); PUT(_p, (size_t)_k); PUT(enc, strlen(enc)); } while (0)
   for (char *ln = (char *)c->buf; ln && *ln; ) {
     char *nl = strchr(ln, '\n'); size_t L = nl ? (size_t)(nl - ln) : strlen(ln); size_t T = L; if (T && ln[T - 1] == '\r') T--;
@@ -332,7 +521,7 @@ static void *serve(void *a) {
       long long rgAt = 0; if (rg) sscanf(rg, "bytes=%lld", &rgAt);
       int useFin = e.tap && e.fin[0] && !(us && !strncmp(us, "/u/", 3)); Conn c; int st = 0; Uint32 tq = SDL_GetTicks();
       for (int pass = 0; pass < 2; pass++) { /* (a tapped stream: where its address led last, then the address itself if that fails) */
-        memset(&c, 0, sizeof c); c.fd = fd; c.e = &e; c.head = !strcmp(method, "HEAD"); c.viaFin = useFin && !pass; c.at = rgAt;
+        memset(&c, 0, sizeof c); c.fd = fd; c.e = &e; c.pcrEntId = id; c.head = !strcmp(method, "HEAD"); c.viaFin = useFin && !pass; c.at = rgAt;
         const char *go = c.viaFin ? e.fin : target; snprintf(c.base, sizeof c.base, "%s", go); c.pl = looks_playlist(target);
         if (e.tap && !c.head && !c.pl) c.tapId = id;
         st = net_pipe_sync(go, hdrs, c.head, on_hdr, on_body, &c, 60);
@@ -342,6 +531,7 @@ static void *serve(void *a) {
       if (e.tap && !c.failed && c.sent && c.status >= 200 && c.status < 300 && strcmp(c.base, target) && strncmp(c.base, "http://127.0.0.1", 16)) { pthread_mutex_lock(&mu); for (int i = 0; i < NENT; i++) if (ents[i].id == id) snprintf(ents[i].fin, sizeof ents[i].fin, "%s", c.base); pthread_mutex_unlock(&mu); } /* (a debrid link's redirect: each seek asked it again, a second or two each) */
       if (getenv("SB_HPROXY_LOG")) { const char *q = strpbrk(target, "?"); const char *b2 = target; for (const char *p2 = target; *p2 && (!q || p2 < q); p2++) if (*p2 == '/') b2 = p2 + 1; int bl = (int)(q ? q - b2 : (long)strlen(b2)); fprintf(stderr, "[hproxy] %s %.*s -> %d (%s, %u ms)\n", c.head ? "HEAD" : "GET", bl > 60 ? 60 : bl, b2, c.status, c.pl ? "playlist" : "data", SDL_GetTicks() - tq); } /* (development: what the TV fetched through here) */
       if (c.sniff) { if (!c.failed) sniff_pass(&c); else { const char *b = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send_all(fd, b, strlen(b)); } } /* (it ended before its first line said anything) */
+      ts_pcr_flush(&c);
       if (c.pl && c.sent && !c.failed && c.bl > 3 && c.buf[0] == 0xEF && c.buf[1] == 0xBB && c.buf[2] == 0xBF) { memmove(c.buf, c.buf + 3, c.bl - 2); c.bl -= 3; } /* (its byte order mark: off) */
       if (c.pl && c.sent && !c.failed && c.bl && !strncmp((const char *)c.buf, "#EXTM3U", 7)) send_playlist(&c, id);
       else if (c.pl && c.sent && c.bl && !c.failed) { char b[160]; int k = snprintf(b, sizeof b, "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", c.bl); if (send_all(fd, b, (size_t)k)) send_all(fd, c.buf, c.bl); } /* named like one, but not: as it came */
@@ -389,10 +579,33 @@ int hproxy_url(const char *url, const char *req, const char *resp, char *out, si
   if (!start()) { snprintf(out, cap, "%s", url); return 0; }
   pthread_mutex_lock(&mu);
   Ent *e = NULL; for (int i = 0; i < NENT; i++) if (ents[i].id && !ents[i].own && !strcmp(ents[i].url, url) && !strcmp(ents[i].req, req ? req : "") && !strcmp(ents[i].resp, resp ? resp : "")) e = &ents[i];
-  if (!e) { e = &ents[entAt]; entAt = (entAt + 1) % NENT; ent_untap(e); e->fin[0] = 0; e->own = 0; e->id = nextId++; snprintf(e->url, sizeof e->url, "%s", url); snprintf(e->req, sizeof e->req, "%s", req ? req : ""); snprintf(e->resp, sizeof e->resp, "%s", resp ? resp : ""); }
+  if (!e) { e = &ents[entAt]; entAt = (entAt + 1) % NENT; ent_untap(e); e->fin[0] = 0; e->own = 0; e->pcrFix = 0; e->pcrShift = -1; e->pcrLogged = 0; e->pcrLead = 0; e->id = nextId++; snprintf(e->url, sizeof e->url, "%s", url); snprintf(e->req, sizeof e->req, "%s", req ? req : ""); snprintf(e->resp, sizeof e->resp, "%s", resp ? resp : ""); }
   /* the file's name stays at the end: players and the subtitle reader guess the container from it */
   const char *q = strchr(url, '?'), *sl = url; for (const char *p = url; *p && (!q || p < q); p++) if (*p == '/') sl = p + 1;
   size_t nl = q ? (size_t)(q - sl) : strlen(sl); if (nl > 120) nl = 0;
   snprintf(out, cap, "http://127.0.0.1:%d/s/%u/%.*s", port, e->id, (int)nl, sl);
   pthread_mutex_unlock(&mu); return 1;
+}
+int hproxy_hls_pcr_url(const char *url, char *out, size_t cap) {
+  if (!start()) { snprintf(out, cap, "%s", url); return 0; }
+  pthread_mutex_lock(&mu);
+  Ent *e = &ents[entAt]; entAt = (entAt + 1) % NENT; ent_untap(e); memset(e, 0, sizeof *e);
+  e->id = nextId++; e->own = 1; e->pcrFix = 1; e->pcrShift = -1; e->pcrLogged = 0;
+  snprintf(e->url, sizeof e->url, "%s", url);
+  const char *q = strchr(url, '?'), *sl = url; for (const char *p = url; *p && (!q || p < q); p++) if (*p == '/') sl = p + 1;
+  size_t nl = q ? (size_t)(q - sl) : strlen(sl); if (nl > 120) nl = 0;
+  snprintf(out, cap, "http://127.0.0.1:%d/s/%u/%.*s", port, e->id, (int)nl, sl);
+  pthread_mutex_unlock(&mu); return 1;
+}
+double hproxy_pcr_lead(const char *localUrl) {
+  unsigned id;
+  const char *p = localUrl ? strstr(localUrl, "/s/") : NULL;
+  if (!p || sscanf(p, "/s/%u", &id) != 1) return 0;
+  double lead = 0;
+  pthread_mutex_lock(&mu);
+  for (int i = 0; i < NENT; i++) {
+    if (ents[i].id == id && ents[i].pcrFix) { lead = ents[i].pcrLead; break; }
+  }
+  pthread_mutex_unlock(&mu);
+  return lead;
 }
